@@ -1,5 +1,5 @@
 import assert from 'node:assert'
-import type { IncomingMessage } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import express, {
@@ -500,7 +500,7 @@ export class Server {
           setHeaders(res, output.headers)
           res.status(200)
           res.header('Content-Type', output.encoding)
-          await pipeline(output.stream, res)
+          await pipeToResponse(output.stream, res)
         } else if (isHandlerPipeThroughBuffer(output)) {
           setHeaders(res, output.headers)
           res.status(200)
@@ -520,7 +520,7 @@ export class Server {
           if (output.body instanceof Readable) {
             // The "Readable" check comes first to avoid calling "lexToJson" on
             // a stream, which would be a bug.
-            await pipeline(output.body, res)
+            await pipeToResponse(output.body, res)
           } else if (encoding === 'application/json') {
             const json = lexToJson(output.body)
             res.json(json)
@@ -761,6 +761,12 @@ export class Server {
             calcKey: options.calcKey ?? defaultKey,
             calcPoints: options.calcPoints ?? defaultPoints,
             keyPrefix: `${nsid}-${i}`,
+            // As for global and shared limits: when the store fails (Redis
+            // down, say), log and let the request through unless the route
+            // asks to fail closed.
+            onError: options.failClosed
+              ? undefined
+              : rateLimiterLoggerErrorHandler,
           }),
         ]
       }
@@ -778,6 +784,13 @@ export class Server {
       bypass,
     })
   }
+}
+
+// pipeline() adds 7 'close' listeners to a ServerResponse. 0 means unlimited.
+function pipeToResponse(stream: Readable, res: ServerResponse) {
+  const max = res.getMaxListeners()
+  if (max > 0) res.setMaxListeners(max + 7)
+  return pipeline(stream, res)
 }
 
 function createErrorMiddleware({

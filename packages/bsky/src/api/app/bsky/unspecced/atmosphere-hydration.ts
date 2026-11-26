@@ -60,6 +60,8 @@ export class AtmosphereTimelineHydrator implements TimelineHydration {
     this.state = {
       ctx: hydrateCtx,
       externalPublicationSubscriptions: new HydrationMap(),
+      externalRecordLikes: new HydrationMap(),
+      externalKnownInteractors: new HydrationMap(),
     }
   }
 
@@ -85,8 +87,11 @@ export class AtmosphereTimelineHydrator implements TimelineHydration {
         this.hydrateCtx,
         {
           hydration: 'basic',
+          knownInteractors: true,
+          knownInteractorsCache: this.state.externalKnownInteractors,
           seenRecordKeys: this.seen,
           publicationSubscriptions: this.state.externalPublicationSubscriptions,
+          recordLikes: this.state.externalRecordLikes,
         },
       ),
     )
@@ -225,8 +230,7 @@ export class AtmosphereTimelineHydrator implements TimelineHydration {
       view,
       viewerState: {
         subscribed: publication
-          ? this.state.externalPublicationSubscriptions?.get(publication) ===
-            true
+          ? !!this.state.externalPublicationSubscriptions?.get(publication)
           : false,
       },
       bskyPostRef,
@@ -324,7 +328,7 @@ export class AtmosphereTimelineHydrator implements TimelineHydration {
         const subscription = publication
           ? this.state.externalPublicationSubscriptions?.get(publication)
           : false
-        subscribed = subscription === true
+        subscribed = !!subscription
         groupable = subscription === false
       } else if (place.stream.livestream.$matches(record)) {
         groupable = !!record.endedAt

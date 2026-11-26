@@ -141,6 +141,7 @@
     "com.atproto.server.requestEmailConfirmation",
     "com.atproto.server.requestEmailUpdate",
     "com.atproto.server.requestPasswordReset",
+    "com.atproto.server.reserveKemKey",
     "com.atproto.server.reserveSigningKey",
     "com.atproto.server.resetPassword",
     "com.atproto.server.revokeAppPassword",
@@ -219,6 +220,7 @@
     "tools.ozone.inbox.appealActionedSubject",
     "tools.ozone.moderation.cancelScheduledActions",
     "tools.ozone.moderation.emitEvent",
+    "tools.ozone.moderation.emitEvents",
     "tools.ozone.moderation.getAccountTimeline",
     "tools.ozone.moderation.getEvent",
     "tools.ozone.moderation.getRecord",
@@ -827,6 +829,10 @@
       "uri": "file://../../lexicons/com/atproto/server/requestPasswordReset.json",
       "cid": "bafyreibs4jk6ndisvztiqprofgm24rluzkotwqbzbqn6i26upcaxa4xr2y"
     },
+    "com.atproto.server.reserveKemKey": {
+      "uri": "file://../../lexicons/com/atproto/server/reserveKemKey.json",
+      "cid": "bafyreifctrk262us4lkvxycv4o7onigvuqarup5ulcwf5qlwkwzudroehy"
+    },
     "com.atproto.server.reserveSigningKey": {
       "uri": "file://../../lexicons/com/atproto/server/reserveSigningKey.json",
       "cid": "bafyreiamtsl3vm5js4f5verpzj7hd7v67e2zulrkc4nacalwzhq6mg7pae"
@@ -1169,7 +1175,11 @@
     },
     "tools.ozone.moderation.emitEvent": {
       "uri": "file://../../lexicons/tools/ozone/moderation/emitEvent.json",
-      "cid": "bafyreib7hk5p57u6tonqgrrpxfnzhr6awk3qacwtvqtu4y72bjnz3mdwwy"
+      "cid": "bafyreigxjwdvu4nw5ch2ce7xhjktx3g5b54tpl7m6ddx5uvrqlg7udjmb4"
+    },
+    "tools.ozone.moderation.emitEvents": {
+      "uri": "file://../../lexicons/tools/ozone/moderation/emitEvents.json",
+      "cid": "bafyreiexxga3e7arencsqzva3aq4tn5gsegnxv2xyakfolnzj5sx4eegam"
     },
     "tools.ozone.moderation.getAccountTimeline": {
       "uri": "file://../../lexicons/tools/ozone/moderation/getAccountTimeline.json",

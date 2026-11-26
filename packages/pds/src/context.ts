@@ -54,11 +54,14 @@ import { fetchLogger, lexiconResolverLogger, oauthLogger } from './logger.js'
 import { ServerMailer } from './mailer/index.js'
 import { ModerationMailer } from './mailer/moderation.js'
 import { buildProxyAgent } from './pipethrough.js'
+import { ProxyLimiter, limiterFetch } from './proxy-limiter.js'
+import { buildOAuthRateLimiterFactory } from './rate-limits.js'
 import {
   LocalViewer,
   type LocalViewerCreator,
 } from './read-after-write/viewer.js'
 import { getRedisClient } from './redis.js'
+import { FailOpenReplayStore } from './replay-store.js'
 import { Sequencer } from './sequencer/index.js'
 import { SpaceNotifications } from './space-notifications.js'
 import { SpacePolicyManager } from './space-policy/manager.js'
@@ -83,6 +86,7 @@ export type AppContextOptions = {
   entrywayClient?: Client
   entrywayAdminClient?: Client
   proxyAgent: undici.Dispatcher
+  appViewProxyAgent?: undici.Dispatcher
   safeFetch: Fetch
   clientAttestationVerifier: ClientAttestationVerifier
   spacePolicyManager: SpacePolicyManager
@@ -112,6 +116,7 @@ export class AppContext implements AsyncDisposable {
   public entrywayClient: Client | undefined
   public entrywayAdminClient: Client | undefined
   public proxyAgent: undici.Dispatcher
+  public appViewProxyAgent: undici.Dispatcher | undefined
   public safeFetch: Fetch
   public clientAttestationVerifier: ClientAttestationVerifier
   public spaceNotifications: SpaceNotifications
@@ -141,6 +146,7 @@ export class AppContext implements AsyncDisposable {
     this.entrywayClient = opts.entrywayClient
     this.entrywayAdminClient = opts.entrywayAdminClient
     this.proxyAgent = opts.proxyAgent
+    this.appViewProxyAgent = opts.appViewProxyAgent
     this.safeFetch = opts.safeFetch
     this.clientAttestationVerifier = opts.clientAttestationVerifier
     this.spacePolicyManager = opts.spacePolicyManager
@@ -257,15 +263,43 @@ export class AppContext implements AsyncDisposable {
       crawlers,
       undefined,
       cfg.db.disableWalAutoCheckpoint,
+      cfg.db.synchronousFull,
     )
     const redisScratch = cfg.redis
       ? getRedisClient(cfg.redis.address, cfg.redis.password)
       : undefined
+    // Without Redis the OAuth provider and verifier check replays in memory.
+    const replayStore = redisScratch
+      ? new FailOpenReplayStore(redisScratch)
+      : undefined
+
+    // One limiter for every request this PDS sends to the AppView: those it
+    // proxies (appViewProxyAgent, below) and those its own handlers make
+    // (bskyAppView.client). Counting only the first kind would leave the
+    // second free to add to a surge the limit is there to hold back.
+    const appViewLimiter =
+      cfg.bskyAppView &&
+      (cfg.bskyAppView.maxRequestsPerSecond > 0 ||
+        cfg.bskyAppView.maxConcurrentRequests > 0)
+        ? new ProxyLimiter(
+            {
+              maxRequestsPerSecond: cfg.bskyAppView.maxRequestsPerSecond,
+              maxConcurrentRequests: cfg.bskyAppView.maxConcurrentRequests,
+              maxQueuedRequests: cfg.bskyAppView.maxQueuedRequests,
+              maxQueueMs: cfg.bskyAppView.maxQueueMs,
+            },
+            {
+              granted: (waitMs) => events.appViewRequestGranted({ waitMs }),
+              rejected: (reason) => events.appViewRequestRejected({ reason }),
+            },
+          )
+        : undefined
 
     const bskyAppView = cfg.bskyAppView
       ? new BskyAppView({
           ...cfg.bskyAppView,
           validateResponse: cfg.service.devMode,
+          fetch: appViewLimiter && limiterFetch(appViewLimiter),
         })
       : undefined
 
@@ -451,6 +485,18 @@ export class AppContext implements AsyncDisposable {
 
     // An agent for performing HTTP requests based on user provided URLs.
     const proxyAgent = buildProxyAgent(cfg.proxy)
+    // The operator sets the AppView's URL, so unlike a DID document's service
+    // endpoint, it is allowed to resolve to a private address.
+    //
+    // Only this agent is limited. The other one serves whatever service a
+    // user names in `atproto-proxy`: a shared cap there would let one user's
+    // slow service hold every slot and starve all other proxied services.
+    const appViewProxyAgent = cfg.bskyAppView
+      ? buildProxyAgent(
+          { ...cfg.proxy, disableSsrfProtection: true },
+          appViewLimiter,
+        )
+      : undefined
 
     const oauthProvider = cfg.oauth.provider
       ? new OAuthProvider({
@@ -468,7 +514,12 @@ export class AppContext implements AsyncDisposable {
             cfg.service.publicUrl,
             cfg.identity.recoveryDidKey,
           ),
-          redis: redisScratch,
+          replayStore,
+          rateLimits: cfg.rateLimits.enabled
+            ? {
+                factory: buildOAuthRateLimiterFactory(redisScratch),
+              }
+            : undefined,
           dpopSecret: secrets.dpopSecret,
           inviteCodeRequired: cfg.invites.required,
           availableUserDomains: cfg.identity.serviceHandleDomains,
@@ -518,12 +569,12 @@ export class AppContext implements AsyncDisposable {
               isTrusted: cfg.oauth.provider?.trustedClients?.includes(clientId),
             }
           },
-          onSignedUp({ account, data, clientId }) {
+          onSignedUp({ account, input, clientId }) {
             events.accountCreated({
               source: 'oauth',
               did: account.did,
               clientId,
-              invited: data.inviteCode != null,
+              invited: input.inviteCode != null,
               deactivated: false,
             })
           },
@@ -562,7 +613,7 @@ export class AppContext implements AsyncDisposable {
     const spacePolicyManager = new SpacePolicyManager(
       actorStore,
       idResolver,
-      safeFetch,
+      (service) => createSafeClient(service, safeFetch, cfg.service.devMode),
     )
 
     const scopeRefGetter = entrywayClient
@@ -575,7 +626,7 @@ export class AppContext implements AsyncDisposable {
         issuer: cfg.oauth.issuer,
         keyset: [await JoseKey.fromKeyLike(jwtPublicKey!, undefined, 'ES256K')],
         dpopSecret: secrets.dpopSecret,
-        redis: redisScratch,
+        replayStore,
         onDecodeToken: async ({ payload, dpopProof }) => {
           // @TODO drop this once oauth provider no longer accepts DPoP proof with
           // query or fragment in "htu" claim.
@@ -645,6 +696,7 @@ export class AppContext implements AsyncDisposable {
       entrywayClient,
       entrywayAdminClient,
       proxyAgent,
+      appViewProxyAgent,
       safeFetch,
       clientAttestationVerifier,
       spacePolicyManager,
@@ -685,14 +737,7 @@ export class AppContext implements AsyncDisposable {
    * Any call built from a DID document's service endpoint must use this.
    */
   safeClient(service: string | URL): Client {
-    return new Client(
-      { service, fetch: this.safeFetch },
-      {
-        validateRequest: this.cfg.service.devMode,
-        validateResponse: this.cfg.service.devMode,
-        strictResponseProcessing: this.cfg.service.devMode,
-      },
-    )
+    return createSafeClient(service, this.safeFetch, this.cfg.service.devMode)
   }
 
   async serviceAuthHeaders(did: string, aud: string, lxm: string) {
@@ -729,12 +774,20 @@ export class AppContext implements AsyncDisposable {
           await this.accountManager.close()
         } finally {
           try {
-            await this.redisScratch?.quit()
+            // A Redis that doesn't answer QUIT (it times out) mustn't fail
+            // shutdown: drop the connection instead.
+            await this.redisScratch
+              ?.quit()
+              .catch(() => this.redisScratch?.disconnect())
           } finally {
             try {
               await this.proxyAgent.destroy()
             } finally {
-              await this.blobstore[Symbol.asyncDispose]()
+              try {
+                await this.appViewProxyAgent?.destroy()
+              } finally {
+                await this.blobstore[Symbol.asyncDispose]()
+              }
             }
           }
         }
@@ -745,6 +798,22 @@ export class AppContext implements AsyncDisposable {
   async [Symbol.asyncDispose]() {
     await this.destroy()
   }
+}
+
+/** See {@link AppContext.safeClient}. */
+function createSafeClient(
+  service: string | URL,
+  safeFetch: Fetch,
+  devMode: boolean,
+): Client {
+  return new Client(
+    { service, fetch: safeFetch },
+    {
+      validateRequest: devMode,
+      validateResponse: devMode,
+      strictResponseProcessing: devMode,
+    },
+  )
 }
 
 const basicAuthHeader = (username: string, password: string) => {

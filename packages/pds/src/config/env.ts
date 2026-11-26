@@ -18,6 +18,9 @@ export function readEnv() {
     maxImportSize: envInt('PDS_MAX_REPO_IMPORT_SIZE'),
     blobUploadLimit: envInt('PDS_BLOB_UPLOAD_LIMIT'),
     devMode: envBool('PDS_DEV_MODE'),
+    trustedProxies: envStr('PDS_TRUSTED_PROXIES')
+      ?.split(',')
+      .map((addr) => addr.trim()),
 
     // hCaptcha
     hcaptchaSiteKey: envStr('PDS_HCAPTCHA_SITE_KEY'),
@@ -40,6 +43,7 @@ export function readEnv() {
     // database
     dataDirectory: envStr('PDS_DATA_DIRECTORY'),
     disableWalAutoCheckpoint: envBool('PDS_SQLITE_DISABLE_WAL_AUTO_CHECKPOINT'),
+    synchronousFull: envBool('PDS_SQLITE_SYNCHRONOUS_FULL'),
     accountDbLocation: envStr('PDS_ACCOUNT_DB_LOCATION'),
     sequencerDbLocation: envStr('PDS_SEQUENCER_DB_LOCATION'),
     didCacheDbLocation: envStr('PDS_DID_CACHE_DB_LOCATION'),
@@ -104,6 +108,18 @@ export function readEnv() {
     bskyAppViewUrl: envStr('PDS_BSKY_APP_VIEW_URL'),
     bskyAppViewDid: envStr('PDS_BSKY_APP_VIEW_DID'),
     bskyAppViewCdnUrlPattern: envStr('PDS_BSKY_APP_VIEW_CDN_URL_PATTERN'),
+    // @NOTE rate and concurrency limits are off by default (0). When enabled,
+    // requests can queue up to 1500 deep for up to 5000 ms; see BksyAppViewConfig.
+    bskyAppViewMaxRequestsPerSecond: envInt(
+      'PDS_BSKY_APP_VIEW_MAX_REQUESTS_PER_SECOND',
+    ),
+    bskyAppViewMaxConcurrentRequests: envInt(
+      'PDS_BSKY_APP_VIEW_MAX_CONCURRENT_REQUESTS',
+    ),
+    bskyAppViewMaxQueuedRequests: envInt(
+      'PDS_BSKY_APP_VIEW_MAX_QUEUED_REQUESTS',
+    ),
+    bskyAppViewMaxQueueMs: envInt('PDS_BSKY_APP_VIEW_MAX_QUEUE_MS'),
 
     // mod service
     modServiceUrl: envStr('PDS_MOD_SERVICE_URL'),

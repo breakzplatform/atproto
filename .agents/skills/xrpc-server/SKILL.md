@@ -84,7 +84,7 @@ Object form for anything else — `auth`, `rateLimit`, `opts`:
 
 ```ts
 server.add(app.bsky.draft.createDraft, {
-  auth: ctx.authVerifier.standard,
+  auth: ctx.authVerifier.standardWriteService(),
   handler: async ({ input, auth }) => {
     const actorDid = auth.credentials.iss
     if (atLimit)
@@ -299,7 +299,8 @@ rejects the connection with that error. The subscription context is
 
 `packages/pds/src/api/com/atproto/sync/subscribeRepos.ts` is the reference
 implementation; `packages/ozone/src/api/label/subscribeLabels.ts` follows the
-same shape.
+same shape. To _consume_ a subscription, see the
+[lex-client skill](../lex-client/SKILL.md#subscriptions).
 
 ## File layout
 

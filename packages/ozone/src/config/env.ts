@@ -18,6 +18,7 @@ export const readEnv = (): OzoneEnvironment => {
     labelStreamBackfillRate: envInt('OZONE_LABEL_STREAM_BACKFILL_RATE'),
     labelQueryWildcardsEnabled: envBool('OZONE_LABEL_QUERY_WILDCARDS_ENABLED'),
     reportTagsDisabled: envBool('OZONE_REPORT_TAGS_DISABLED'),
+    languageTagRecordTypes: envStr('OZONE_LANGUAGE_TAG_RECORD_TYPES'),
     appviewUrl: envStr('OZONE_APPVIEW_URL') as UriString,
     appviewDid: envStr('OZONE_APPVIEW_DID') as DidString,
     appviewPushEvents: envBool('OZONE_APPVIEW_PUSH_EVENTS'),
@@ -62,7 +63,9 @@ export const readEnv = (): OzoneEnvironment => {
     assignmentQueueDurationMs: envInt('OZONE_ASSIGNMENT_QUEUE_DURATION_MS'),
     assignmentReportDurationMs: envInt('OZONE_ASSIGNMENT_REPORT_DURATION_MS'),
     inboxAppealWindowMonths: envInt('OZONE_INBOX_APPEAL_WINDOW_MONTHS'),
+    inboxAppealableTags: envList('OZONE_INBOX_APPEALABLE_TAGS'),
     inboxStartAt: envStr('OZONE_INBOX_START_AT'),
+    inboxPushEnabled: envBool('OZONE_INBOX_PUSH_ENABLED'),
     inboxPolicyDefaultUrl: envStr('OZONE_INBOX_POLICY_DEFAULT_URL'),
     strikeSuspensionConfig: envStr('NEXT_PUBLIC_STRIKE_SUSPENSION_CONFIG'),
     statsComputerIntervalMinutes: envInt(
@@ -76,7 +79,9 @@ export type OzoneEnvironment = {
   nodeEnv?: string
   strikeSuspensionConfig?: string
   inboxAppealWindowMonths?: number
+  inboxAppealableTags?: string[]
   inboxStartAt?: string
+  inboxPushEnabled?: boolean
   inboxPolicyDefaultUrl?: string
   devMode?: boolean
   version?: string
@@ -89,6 +94,7 @@ export type OzoneEnvironment = {
   labelStreamBackfillRate?: number
   labelQueryWildcardsEnabled?: boolean
   reportTagsDisabled?: boolean
+  languageTagRecordTypes?: string
   appviewUrl?: UriString
   appviewDid?: DidString
   appviewPushEvents?: boolean

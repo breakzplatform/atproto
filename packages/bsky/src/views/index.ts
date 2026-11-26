@@ -54,7 +54,10 @@ import {
   uriToDid,
   uriToDid as creatorFromUri,
 } from '../util/uris.js'
-import { externalRecordView as externalRecordViewBase } from './external.js'
+import {
+  type ExternalRecordViewOptions,
+  externalRecordView as externalRecordViewBase,
+} from './external.js'
 import {
   MAX_PROFILE_LINKS,
   isAllowedProfileLinkUrl,
@@ -602,6 +605,23 @@ export class Views {
     )
   }
 
+  /** Personalized social proof for an external record, in interaction order. */
+  externalKnownInteractors(
+    uri: AtUriString,
+    state: HydrationState,
+  ): KnownLikers | undefined {
+    const viewer = state.ctx?.viewer
+    const known = viewer ? state.externalKnownInteractors?.get(uri) : undefined
+    if (!known) return
+    return this.knownSubjects(
+      new AtUri(uri).did,
+      known.count,
+      [...new Set(known.actors)].filter((did) => did !== viewer).slice(0, 3),
+      'actors',
+      state,
+    )
+  }
+
   private knownSubjects<Key extends 'followers' | 'actors'>(
     did: DidString,
     count: number,
@@ -1144,6 +1164,10 @@ export class Views {
           ? this.embed(uri, post.record.embed, state, depth + 1)
           : undefined,
       bookmarkCount: aggs?.bookmarks ?? 0,
+      viewCount:
+        state.ctx?.viewer === authorDid
+          ? (state.postViewCounts?.get(uri) ?? undefined)
+          : undefined,
       replyCount: aggs?.replies ?? 0,
       repostCount: aggs?.reposts ?? 0,
       likeCount: aggs?.likes ?? 0,
@@ -2365,8 +2389,9 @@ export class Views {
     state: HydrationState,
     now = Date.now(),
     cid?: string,
+    options?: ExternalRecordViewOptions,
   ): $Typed<ExternalRecordView> | undefined {
-    return externalRecordViewBase(this, uri, state, now, cid)
+    return externalRecordViewBase(this, uri, state, now, cid, options)
   }
 
   externalEmbed(

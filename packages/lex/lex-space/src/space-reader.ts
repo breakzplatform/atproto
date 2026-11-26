@@ -6,6 +6,7 @@ import {
   type CidString,
   type DidString,
   type Infer,
+  type InferMethodOutputBody,
   type LexMap,
   type Main,
   type NsidString,
@@ -20,13 +21,17 @@ import {
 } from '@atproto/lex-client'
 import {
   type Cid,
-  type TypedLexMap,
   checkCid,
   isCidForBytes,
+  isPlainObject,
   parseCid,
 } from '@atproto/lex-data'
 import {
   type $Typed,
+  type Issue,
+  IssueInvalidType,
+  IssueInvalidValue,
+  LexValidationError,
   type RecordKeyValue,
   type RecordSchema,
   type Space,
@@ -75,7 +80,8 @@ import listRepoOps from './lexicons/com/atproto/space/listRepoOps.js'
 import listWriters from './lexicons/com/atproto/space/listWriters.js'
 import type {
   SpaceCollection,
-  SpaceCollectionSchema,
+  SpaceRecordInput,
+  SpaceRecordSchema,
 } from './space-collection.js'
 import {
   type BuildSpaceCredentialProviderOptions,
@@ -91,10 +97,12 @@ export type * from './delegation-token-provider.js'
 export type {
   AtprotoDidResolver,
   BuildSpaceCredentialProviderOptions,
-  SpaceCollectionSchema,
+  SpaceCollection,
   SpaceCredential,
   SpaceCredentialProvider,
   SpaceCredentialProviderOptions,
+  SpaceRecordInput,
+  SpaceRecordSchema,
 }
 export { SpaceRef }
 
@@ -121,7 +129,12 @@ export declare namespace SpaceReader {
      */
     credentialProvider?: SpaceCredentialProvider
 
-    /** Used for all requests. */
+    /**
+     * Used for all requests. Defaults to `globalThis.fetch`. On a server, pass
+     * one that refuses private and loopback addresses (e.g. `safeFetchWrap()`
+     * from `@atproto-labs/fetch-node`): the hosts requested are named by DID
+     * documents.
+     */
     fetch?: typeof globalThis.fetch
   }
 
@@ -147,6 +160,57 @@ export declare namespace SpaceReader {
       cursor?: string
       excludeValues?: boolean
     }
+
+  export type RecordsOptions = Omit<
+    ListRecordsOptions,
+    'collection' | 'excludeValues'
+  >
+
+  export type ListOptions = RecordsOptions
+
+  export type ListOutput<T extends RecordSchema> = Omit<
+    InferMethodOutputBody<typeof listRecords>,
+    'records'
+  > & {
+    /** Every listed record, flagged with whether it matched the schema. */
+    records: ListRecordItem<Infer<T>>[]
+  }
+
+  export type ListRecordItem<Value extends LexMap> = Omit<
+    ListedRecord,
+    'value'
+  > &
+    (
+      | { valid: true; value: Value }
+      | { valid: false; value?: LexMap; error: LexValidationError }
+    )
+
+  /** A valid record of each collection of `T`, its value keyed by `K`. */
+  type ValidRecord<
+    T extends RecordSchema,
+    K extends 'value' | 'record',
+  > = T extends unknown // Distributes over unions
+    ? { valid: true; collection: T['$type'] } & { [_ in K]: Infer<T> }
+    : never
+
+  /**
+   * A listed record of a repo, flagged with whether it is valid: of a
+   * collection declared by the space type, and matching the space type's
+   * schema of that collection. Checking `collection` narrows `value`.
+   */
+  export type RecordsItem<S extends Space = Space> = Omit<
+    ListedRecord,
+    'collection' | 'value'
+  > &
+    (
+      | ValidRecord<SpaceRecordSchema<S>, 'value'>
+      | {
+          valid: false
+          collection: NsidString
+          value?: LexMap
+          error: LexValidationError
+        }
+    )
 
   export type GetRecordOptions = ReaderXrpcOptions<typeof getRecord, 'params'> &
     RepoParam
@@ -286,8 +350,8 @@ export declare namespace SpaceReader {
   }
 
   /**
-   * A record of the space, flagged with whether its collection is one of the
-   * collections declared by the space type. It is not validated.
+   * A record of the space, flagged with whether it is valid, as
+   * {@link RecordsItem} is. Checking `collection` narrows `record`.
    */
   export type AllRecordsItem<S extends Space = Space> = {
     /** The account whose repo holds the record. */
@@ -295,32 +359,14 @@ export declare namespace SpaceReader {
     rkey: RecordKeyString
     cid: Cid
   } & (
+    | ValidRecord<SpaceRecordSchema<S>, 'record'>
     | {
-        valid: true
-        collection: SpaceCollection<S>
-        record: TypedLexMap<SpaceCollection<S>>
+        valid: false
+        collection: NsidString
+        record: LexMap
+        error: LexValidationError
       }
-    | { valid: false; collection: NsidString; record: LexMap }
   )
-
-  /**
-   * A record of the space, of a collection described by `T`, flagged with
-   * whether it matched its schema. With several schemas, checking `collection`
-   * narrows `record`.
-   */
-  export type AllRecordsSchemaItem<T extends RecordSchema> =
-    // Distributes over unions, so that checking `collection` narrows `record`
-    T extends unknown
-      ? {
-          /** The account whose repo holds the record. */
-          repo: DidString
-          collection: T['$type']
-          rkey: RecordKeyString
-          cid: Cid
-        } & (
-          { valid: true; record: Infer<T> } | { valid: false; record: LexMap }
-        )
-      : never
 }
 
 /**
@@ -351,17 +397,23 @@ export class SpaceReader<S extends Space = Space> {
   readonly #resolver: AtprotoDidResolver
   readonly #fetch: typeof globalThis.fetch
   readonly #credentialProvider: SpaceCredentialProviderCache
+  /** The space type's record schemas, by collection. */
+  readonly #collectionSchemas: ReadonlyMap<NsidString, RecordSchema>
+  readonly #classify: RecordClassifier
 
   /**
-   * Reads a space, identified by its URI or by its authority and key.
+   * Reads a space, identified by its URI or by its authority and key, of the
+   * type described by `ns` (a space schema, or a namespace exporting one as
+   * `main`).
    *
-   * @throws {TypeError} if the space is not of the type described by `schema`
+   * @throws {TypeError} if the space is not of that type
    */
   static openSpace<const S extends Space>(
-    schema: S,
+    ns: Main<S>,
     space: SpaceRefString | SpaceRef | SpaceReader.AuthorityRef<S>,
     options?: SpaceReader.Options,
   ): SpaceReader<S> {
+    const schema = getMain(ns)
     const ref =
       typeof space === 'string'
         ? SpaceRef.parse(space)
@@ -396,11 +448,15 @@ export class SpaceReader<S extends Space = Space> {
       }),
     }: SpaceReader.Options = {},
   ) {
-    if (ref.spaceType !== schema.nsid) {
-      throw new TypeError(`${ref} is not a ${schema.nsid} space`)
+    if (ref.spaceType !== schema.spaceType) {
+      throw new TypeError(`${ref} is not a ${schema.spaceType} space`)
     }
     this.uri = ref.toString()
 
+    this.#collectionSchemas = new Map(
+      schema.collections.map((c): [NsidString, RecordSchema] => [c.$type, c]),
+    )
+    this.#classify = recordClassifier(this.#collectionSchemas)
     this.#resolver = didResolver
     this.#fetch = fetch
     this.#credentialProvider =
@@ -477,18 +533,99 @@ export class SpaceReader<S extends Space = Space> {
   }
 
   /**
-   * Iterates over the records of a repo.
+   * Iterates over the records of a repo, in every collection, flagged with
+   * whether they are valid: of a collection declared by the space type, and
+   * matching the space type's schema of that collection. Records listed under
+   * a collection other than their `$type` are invalid.
    *
    * @note Listed records are not covered by a MAC; see {@link getRepo} for a
    * verified copy of a repo.
+   *
+   * @example
+   * ```typescript
+   * for await (const record of space.records({ repo })) {
+   *   if (!record.valid) record.error // LexValidationError
+   *   else if (record.collection === com.example.post.$type) record.value // com.example.post.Main
+   * }
+   * ```
    */
   async *records(
+    options: SpaceReader.RecordsOptions,
+  ): AsyncGenerator<SpaceReader.RecordsItem<S>, void, undefined> {
+    for await (const record of this.#listedRecords(options)) {
+      yield listRecordItem(record, this.#classify) as SpaceReader.RecordsItem<S>
+    }
+  }
+
+  /**
+   * Lists a page of a collection's records, each validated against the space
+   * type's schema of the collection. Records listed outside of the collection
+   * are invalid.
+   *
+   * @example
+   * ```typescript
+   * const { records, cursor } = await space.list(com.example.post.$type, {
+   *   repo,
+   * })
+   * for (const record of records) {
+   *   if (record.valid) record.value // com.example.post.Main
+   * }
+   * ```
+   */
+  async list<const C extends SpaceCollection<S>>(
+    collection: C,
+    options: SpaceReader.ListOptions,
+  ): Promise<SpaceReader.ListOutput<SpaceRecordSchema<S, C>>> {
+    const classify = this.#collectionClassifier(collection)
+    const { body } = await this.listRecords({ ...options, collection })
+    const records = body.records.map((record) =>
+      listRecordItem<Infer<SpaceRecordSchema<S, C>>>(record, classify),
+    )
+    return { ...body, records }
+  }
+
+  /**
+   * Iterates over a collection's records, each validated against the space
+   * type's schema of the collection, handling pagination. Records listed
+   * outside of the collection are invalid.
+   */
+  async *listAll<const C extends SpaceCollection<S>>(
+    collection: C,
+    options: SpaceReader.ListOptions,
+  ): AsyncGenerator<
+    SpaceReader.ListRecordItem<Infer<SpaceRecordSchema<S, C>>>,
+    void,
+    undefined
+  > {
+    const classify = this.#collectionClassifier(collection)
+    for await (const record of this.#listedRecords({
+      ...options,
+      collection,
+    })) {
+      yield listRecordItem<Infer<SpaceRecordSchema<S, C>>>(record, classify)
+    }
+  }
+
+  /**
+   * Classifies the records listed in `collection` (see {@link recordClassifier})
+   * against the space type's schema of that collection only.
+   *
+   * @throws {TypeError} if `collection` is not declared by the space type
+   */
+  #collectionClassifier(collection: NsidString): RecordClassifier {
+    const schema = this.collectionSchema(collection)
+    return recordClassifier(new Map([[collection, schema]]))
+  }
+
+  /** Iterates over the listed records of a repo, across pages. */
+  async *#listedRecords(
     options: SpaceReader.ListRecordsOptions,
   ): AsyncGenerator<ListRecordsRecord, void, undefined> {
     let { cursor } = options
     do {
       const { body } = await this.listRecords({ ...options, cursor })
       yield* body.records
+      // Guard against a server returning the same cursor
       if (body.cursor === cursor) return
       cursor = body.cursor
     } while (cursor)
@@ -782,59 +919,28 @@ export class SpaceReader<S extends Space = Space> {
    * yielded. Repos removed from the writer set, and repos that are unavailable
    * (not found, taken down, suspended or deactivated), are skipped.
    *
-   * Every record is yielded, flagged with whether its collection is declared
-   * by the space type. With `collections`, only the records of these
-   * collections are yielded, flagged with whether they match their schema.
-   * These must be collections declared by the space type, unless
-   * `validateRequest` is `false`.
+   * Every record is yielded, flagged with whether it is valid, as by
+   * {@link records}: of a collection declared by the space type, and matching
+   * the space type's schema of that collection. Records stored under a
+   * collection other than their `$type` are invalid.
    *
    * @example
    * ```typescript
    * for await (const record of space.allRecords()) {
-   *   if (record.valid) record.record // of a declared collection
-   * }
-   *
-   * for await (const post of space.allRecords({ collections: [com.example.post] })) {
-   *   if (post.valid) post.record // com.example.post.Main
+   *   if (record.valid && record.collection === com.example.post.$type) {
+   *     record.record // com.example.post.Main
+   *   }
    * }
    * ```
    */
-  allRecords(
-    options?: SpaceReader.AllRecordsOptions,
-  ): AsyncGenerator<SpaceReader.AllRecordsItem<S>, void, undefined>
-  allRecords<const T extends RecordSchema>(
-    options: SpaceReader.AllRecordsOptions & {
-      collections: readonly SpaceCollectionSchema<S, T>[]
-      validateRequest?: true
-    },
-  ): AsyncGenerator<SpaceReader.AllRecordsSchemaItem<T>, void, undefined>
-  allRecords<const T extends RecordSchema>(
-    options: SpaceReader.AllRecordsOptions & {
-      collections: readonly Main<T>[]
-      validateRequest: false
-    },
-  ): AsyncGenerator<SpaceReader.AllRecordsSchemaItem<T>, void, undefined>
   async *allRecords({
-    collections,
-    validateRequest,
     concurrency = 4,
     signal,
-  }: SpaceReader.AllRecordsOptions & {
-    collections?: readonly unknown[]
-    validateRequest?: boolean
-  } = {}): AsyncGenerator<
-    | SpaceReader.AllRecordsItem<S>
-    | SpaceReader.AllRecordsSchemaItem<RecordSchema>,
+  }: SpaceReader.AllRecordsOptions = {}): AsyncGenerator<
+    SpaceReader.AllRecordsItem<S>,
     void,
     undefined
   > {
-    const schemas = (
-      collections as readonly Main<RecordSchema>[] | undefined
-    )?.map(getMain)
-    if (schemas && validateRequest !== false) {
-      for (const { $type } of schemas) this.assertCollection($type)
-    }
-
     // A repo listed again was updated while listing: its last entry is current.
     const writers = new Map<DidString, SpaceReader.ListedWriter>()
     for await (const entry of this.writers({ signal })) {
@@ -866,40 +972,30 @@ export class SpaceReader<S extends Space = Space> {
       for (const [i, snapshot] of snapshots.entries()) {
         for (const record of snapshot?.records ?? []) {
           const item = { ...record, repo: batch[i] }
-          if (!schemas) {
-            yield this.isCollection(record.collection)
-              ? ({ ...item, valid: true } as SpaceReader.AllRecordsItem<S>)
-              : { ...item, valid: false }
-            continue
-          }
-          const schema = schemas.find((s) => s.$type === record.collection)
-          if (!schema) continue
-          const result = schema.safeValidate(record.record)
-          yield result.success
-            ? { ...item, valid: true, record: result.value }
-            : { ...item, valid: false }
+          const result = this.#classify(record.collection, record.record)
+          yield (
+            result.valid
+              ? { ...item, valid: true, record: result.value }
+              : { ...item, valid: false, error: result.error }
+          ) as SpaceReader.AllRecordsItem<S>
         }
       }
     }
   }
 
-  /** Whether `collection` is one of the collections declared by the space type. */
-  protected isCollection(collection: NsidString): boolean {
-    return (this.schema.collections as readonly NsidString[]).includes(
-      collection,
-    )
-  }
-
   /**
-   * @throws {TypeError} if `collection` is not one of the collections declared
-   * by the space type
+   * The space type's schema of `collection`.
+   *
+   * @throws {TypeError} if `collection` is not declared by the space type
    */
-  protected assertCollection(collection: NsidString): void {
-    if (!this.isCollection(collection)) {
+  protected collectionSchema(collection: NsidString): RecordSchema {
+    const schema = this.#collectionSchemas.get(collection)
+    if (!schema) {
       throw new TypeError(
-        `${collection} is not a collection of ${this.schema.nsid} spaces`,
+        `${collection} is not a collection of ${this.schema.spaceType} spaces`,
       )
     }
+    return schema
   }
 
   /**
@@ -1127,4 +1223,63 @@ function isVerificationError(err: unknown): boolean {
 
 function cidEquals(a: Cid | null, b: Cid | null): boolean {
   return a === null || b === null ? a === b : a.equals(b)
+}
+
+/** How a record is classified (see `SpaceReader.RecordsItem`). */
+type Classification =
+  { valid: true; value: LexMap } | { valid: false; error: LexValidationError }
+
+type RecordClassifier = (
+  collection: NsidString,
+  value: unknown,
+) => Classification
+
+/**
+ * Classifies the records of a space: valid if they match the schema of their
+ * collection among `schemas`. The records of other collections, and the
+ * records stored under a collection other than their `$type` (not every host
+ * checks it), are invalid.
+ */
+function recordClassifier(
+  schemas: ReadonlyMap<NsidString, RecordSchema>,
+): RecordClassifier {
+  const expected = [...schemas.keys()]
+
+  return (collection, value) => {
+    if (!isPlainObject(value) || !('$type' in value)) {
+      return invalid(new IssueInvalidType([], value, ['$typed']))
+    }
+
+    const { $type } = value
+    if (typeof $type !== 'string') {
+      return invalid(new IssueInvalidType(['$type'], $type, ['string']))
+    }
+    if ($type !== collection) {
+      return invalid(new IssueInvalidValue(['$type'], $type, [collection]))
+    }
+
+    const schema = schemas.get($type as NsidString)
+    if (!schema) {
+      return invalid(new IssueInvalidValue(['$type'], $type, expected))
+    }
+
+    const result = schema.safeValidate(value)
+    return result.success
+      ? { valid: true, value: result.value }
+      : { valid: false, error: result.reason }
+  }
+}
+
+function invalid(issue: Issue): { valid: false; error: LexValidationError } {
+  return { valid: false, error: new LexValidationError([issue]) }
+}
+
+function listRecordItem<Value extends LexMap>(
+  record: ListRecordsRecord,
+  classify: RecordClassifier,
+): SpaceReader.ListRecordItem<Value> {
+  const result = classify(record.collection, record.value)
+  return result.valid
+    ? { ...record, valid: true, value: result.value as Value }
+    : { ...record, valid: false, error: result.error }
 }

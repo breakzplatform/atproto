@@ -81,7 +81,7 @@ export default function (server: Server, ctx: AppContext) {
   const getExplore = createPipeline(skeleton, hydration, noRules, presentation)
   const fetchExploreTabSkeleton = createFetchExploreTabSkeleton()
   server.add(app.bsky.unspecced.getAtmosphereExploreTab, {
-    auth: ctx.authVerifier.standardOptional,
+    auth: ctx.authVerifier.standardReadOptional(),
     handler: async ({ auth, params, req, signal }) => {
       const viewer = auth.credentials.iss
       const features = ctx.featureGatesClient.scope(
@@ -230,7 +230,10 @@ async function skeleton({
         : completeGroups(select(config.articles)),
     ),
     articleRecIdStr: recommendations?.recIdStr,
-    publications: orderGroups(completeGroups(select(config.publications))),
+    // @NOTE Randomize candidates within priority buckets before selection's cap.
+    publications: orderGroups(
+      completeGroups(select(shuffle(config.publications))),
+    ),
     photos: orderGroups(
       galleryRecommendations && galleryRecommendations.galleries.length > 0
         ? mapDefined(
@@ -279,7 +282,9 @@ async function hydration({
   ]
   const dids = [...new Set(mapDefined(skeleton.apps, ({ did }) => did))]
   const [externalState, appProfileState] = await Promise.all([
-    ctx.hydrator.hydrateEmbedExternalViewFromUris(uris, params.hydrateCtx),
+    ctx.hydrator.hydrateEmbedExternalViewFromUris(uris, params.hydrateCtx, {
+      knownInteractors: true,
+    }),
     dids.length
       ? ctx.hydrator.hydrateProfilesDetailed(dids, params.hydrateCtx, {
           knownFollowersDids: dids,
@@ -572,12 +577,16 @@ type SkeletonState = {
  * so presentation keeps this order.
  */
 function orderGroups<T extends RecordGroup>(groups: T[]): T[] {
-  const shuffled = [...groups]
+  return shuffle(groups).slice(0, MAX_LIST_ITEMS)
+}
+
+function shuffle<T>(items: T[]): T[] {
+  const shuffled = [...items]
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1))
     ;[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
   }
-  return shuffled.slice(0, MAX_LIST_ITEMS)
+  return shuffled
 }
 
 function completeGroups(groups: Group[] = []): RecordGroup[] {

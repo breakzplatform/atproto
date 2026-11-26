@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { P256Keypair } from '@atproto/crypto'
 import type { Did, DidDocument } from '@atproto/did'
 import { XrpcAuthenticationError } from '@atproto/lex-client'
-import { l } from '@atproto/lex-schema'
+import { LexValidationError, l } from '@atproto/lex-schema'
 import { createSpaceCredential } from '@atproto/space'
 import { collect, nsidOf, recordCalls } from '../tests/_util.js'
 import type { AtprotoDidResolver } from './atproto-did-resolver.js'
@@ -18,8 +18,17 @@ const BOB = 'did:plc:bob'
 const REV = '3jzfcijpj2z2a'
 const CID = 'bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a'
 
-const group = l.space('any', 'com.example.group', ['com.example.note'])
-const SPACE = `at://${AUTHORITY}/space/${group.nsid}/main` as const
+const note = l.record('tid', 'com.example.note', l.object({ text: l.string() }))
+const other = l.record('tid', 'com.example.other', l.object({}))
+
+const task = l.record(
+  'tid',
+  'com.example.task',
+  l.object({ done: l.boolean() }),
+)
+
+const group = l.space('any', 'com.example.group', [note, task])
+const SPACE = `at:space/${AUTHORITY}/${group.spaceType}/main` as const
 
 type Route = (request: Request) => Response | Promise<Response>
 
@@ -97,12 +106,28 @@ const write = (repo: string) => ({
   spaceRev: REV,
 })
 
-const record = (rkey: string) => ({
-  collection: 'com.example.note',
+const listed = (rkey: string, collection: string, value?: object) => ({
+  collection,
   rkey,
   cid: CID,
-  value: { $type: 'com.example.note' },
+  value,
 })
+
+const record = (rkey: string) => listed(rkey, note.$type, { $type: note.$type })
+
+const collectionOf = (request: Request) =>
+  new URL(request.url).searchParams.get('collection')
+
+/** One record for each way a listed record is classified. */
+const classified = [
+  listed('valid', note.$type, note.$build({ text: 'hello' })),
+  listed('invalid', note.$type, { $type: note.$type }),
+  listed('task', task.$type, task.$build({ done: true })),
+  listed('undeclared', other.$type, { $type: other.$type }),
+  listed('mislisted', note.$type, task.$build({ done: true })),
+  listed('untyped', note.$type, { text: 'hello' }),
+  listed('excluded', note.$type),
+]
 
 describe(SpaceReader, () => {
   describe('writers', () => {
@@ -175,6 +200,95 @@ describe(SpaceReader, () => {
       const records = await collect(reader.records({ repo: ALICE }))
       expect(records.map((r) => r.rkey)).toEqual(['a', 'b'])
       expect(to(listRecords)).toHaveLength(2)
+    })
+
+    it("validates records against the space type's schemas", async () => {
+      const { reader, to } = stubSpace({
+        [listRecords.$lxm]: reply({ records: classified }),
+      })
+
+      const records = await collect(reader.records({ repo: ALICE }))
+      expect(records.map((r) => [r.rkey, r.valid])).toEqual([
+        ['valid', true],
+        ['invalid', false],
+        ['task', true],
+        ['undeclared', false],
+        ['mislisted', false],
+        ['untyped', false],
+        ['excluded', false],
+      ])
+      for (const r of records) {
+        if (!r.valid) expect(r.error).toBeInstanceOf(LexValidationError)
+      }
+      expect(records.find((r) => r.rkey === 'undeclared')).toMatchObject({
+        error: {
+          issues: [{ path: ['$type'], values: [note.$type, task.$type] }],
+        },
+      })
+      expect(records.find((r) => r.rkey === 'mislisted')).toMatchObject({
+        error: { issues: [{ path: ['$type'], values: [note.$type] }] },
+      })
+      expect(to(listRecords).map(collectionOf)).toEqual([null])
+
+      type Item = (typeof records)[number]
+      expectTypeOf<Item['valid']>().toEqualTypeOf<boolean>()
+      expectTypeOf<
+        Extract<Item, { valid: true }>['collection']
+      >().toEqualTypeOf<typeof note.$type | typeof task.$type>()
+      expectTypeOf<
+        Extract<Item, { collection: typeof note.$type }>['value']['text']
+      >().toEqualTypeOf<string>()
+      expectTypeOf<
+        Extract<Item, { collection: typeof task.$type }>['value']['done']
+      >().toEqualTypeOf<boolean>()
+    })
+  })
+
+  describe('list', () => {
+    it('flags records listed outside of the requested collection', async () => {
+      const { reader, to } = stubSpace({
+        [listRecords.$lxm]: reply({ records: classified }),
+      })
+
+      const { records } = await reader.list(note.$type, { repo: ALICE })
+      expect(records.map((r) => [r.rkey, r.valid])).toEqual([
+        ['valid', true],
+        ['invalid', false],
+        ['task', false],
+        ['undeclared', false],
+        ['mislisted', false],
+        ['untyped', false],
+        ['excluded', false],
+      ])
+      expect(records.find((r) => r.rkey === 'task')).toMatchObject({
+        error: { issues: [{ path: ['$type'], values: [note.$type] }] },
+      })
+      expect(to(listRecords).map(collectionOf)).toEqual([note.$type])
+      type Item = (typeof records)[number]
+      expectTypeOf<Item['valid']>().toEqualTypeOf<boolean>()
+      expectTypeOf<
+        Extract<Item, { valid: true }>['value']['text']
+      >().toEqualTypeOf<string>()
+
+      expect(
+        await collect(reader.listAll(note.$type, { repo: ALICE })),
+      ).toEqual(records)
+    })
+
+    it('refuses collections not declared by the space type', async () => {
+      const { reader, to } = stubSpace()
+
+      await expect(
+        // @ts-expect-error not a collection of the space type
+        reader.list(other.$type, { repo: ALICE }),
+      ).rejects.toThrow(
+        `${other.$type} is not a collection of ${group.spaceType} spaces`,
+      )
+      await expect(
+        // @ts-expect-error not a collection of the space type
+        reader.listAll(other.$type, { repo: ALICE }).next(),
+      ).rejects.toThrow(TypeError)
+      expect(to(listRecords)).toHaveLength(0)
     })
   })
 

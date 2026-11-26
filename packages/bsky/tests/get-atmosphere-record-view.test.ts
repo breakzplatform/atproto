@@ -129,6 +129,7 @@ async function setup() {
   const versions = new Map<string, TypedLexMap>([
     [`${docUri}@${cidB}`, document('Pinned')],
   ])
+  const viewerActions = new Map<AtUriString, AtUriString>()
   const takenDown = new Set<string>()
   const blocked = new Set<string>()
   const backlinks = new Map<string, AtUriString[]>([
@@ -174,15 +175,34 @@ async function setup() {
           }),
         }),
         getAtmosphereBacklinkCounts: ({ targetUris }) => ({
-          results: targetUris.map((targetUri) => ({
-            targetUri,
-            counts: { [site.standard.graph.recommend.$type]: 7n },
-          })),
+          results: targetUris.map((targetUri) => {
+            const counts: Record<string, bigint> =
+              targetUri === galleryUri
+                ? { [social.grain.gallery.item.$type]: 27n }
+                : { [site.standard.graph.recommend.$type]: 7n }
+            return { targetUri, counts }
+          }),
         }),
         getAtmosphereBacklinks: ({ collection, targetUri }) => ({
           backlinks: (backlinks.get(`${targetUri}|${collection}`) ?? []).map(
             (uri) => ({ uri }),
           ),
+        }),
+        getAtmosphereBacklinksByActor: ({
+          targetUris,
+          actorDid,
+          collection,
+        }) => ({
+          results: targetUris.map((targetUri) => {
+            const action =
+              actorDid === viewer
+                ? viewerActions.get(targetUri as AtUriString)
+                : undefined
+            return {
+              targetUri,
+              uris: action?.includes(`/${collection}/`) ? [action] : [],
+            }
+          }),
         }),
         getActors: ({ dids }) => ({
           actors: dids.map(() => ({ exists: true, handle: 'author.test' })),
@@ -222,13 +242,15 @@ async function setup() {
     modServiceDid: modService,
     adminPasses: [],
   })
-  authVerifier.standard = async ({ req }) => {
-    const iss = req.headers['x-test-iss']
-    if (typeof iss !== 'string') throw new AuthRequiredError()
-    return {
-      credentials: { type: 'standard', iss: iss as never, aud: 'did:web:x' },
+  authVerifier.standardRead =
+    () =>
+    async ({ req }) => {
+      const iss = req.headers['x-test-iss']
+      if (typeof iss !== 'string') throw new AuthRequiredError()
+      return {
+        credentials: { type: 'standard', iss: iss as never, aud: 'did:web:x' },
+      }
     }
-  }
   const ctx = {
     hydrator,
     views,
@@ -253,6 +275,7 @@ async function setup() {
   return {
     latest,
     versions,
+    viewerActions,
     takenDown,
     blocked,
     spies,
@@ -370,6 +393,10 @@ describe('app.bsky.unspecced.getAtmosphereRecordView', () => {
     await using fixture = await setup()
     const { body } = await fixture.query({ uri: galleryUri })
     expect(body.view?.$type).toBe(app.bsky.embed.external.viewGallery.$type)
+    expect(body.view).toMatchObject({
+      photoCount: 27,
+      items: [{ alt: 'A photo' }],
+    })
     expect(uris(body.associatedRefs)).toEqual([galleryUri, itemUri, photoUri])
     expect(body.associatedRecords).toHaveLength(3)
     expect(body.associatedRecords?.[2]).toMatchObject({ alt: 'A photo' })
@@ -540,6 +567,90 @@ describe('app.bsky.unspecced.getAtmosphereRecordViews', () => {
       [docUri, missingUri, postUri],
       [pubUri, otherPub],
     ])
+  })
+
+  it('returns viewer recommendations and favorites for latest and exact roots, isolated by account and request', async () => {
+    await using fixture = await setup()
+    const recommend = atUri(
+      viewer,
+      site.standard.graph.recommend.$type,
+      'my-recommend',
+    )
+    const favorite = atUri(viewer, social.grain.favorite.$type, 'my-favorite')
+    fixture.viewerActions.set(docUri, recommend)
+    fixture.viewerActions.set(galleryUri, favorite)
+    const input = {
+      records: [
+        { uri: docUri },
+        { uri: docUri, cid: cidB },
+        { uri: galleryUri },
+      ],
+    }
+    const { status, body } = await fixture.fetchBatch(input)
+    expect(status).toBe(200)
+    expect(body.views.map((result) => result.view)).toMatchObject([
+      { viewer: { like: recommend } },
+      { viewer: { like: recommend } },
+      { viewer: { like: favorite } },
+    ])
+    const associated = body.views.flatMap(
+      (result) => uris(result.associatedRefs) ?? [],
+    )
+    expect(associated).not.toContain(recommend)
+    expect(associated).not.toContain(favorite)
+    expect((await fixture.query({ uri: docUri })).body.view).toMatchObject({
+      viewer: { like: recommend },
+    })
+    const other = await fixture.fetchBatch(input, 'did:plc:other')
+    expect(other.status).toBe(200)
+    expect(other.body.views.map((result) => result.view)).toMatchObject([
+      { viewer: {} },
+      { viewer: {} },
+      { viewer: {} },
+    ])
+    fixture.viewerActions.clear()
+    expect((await fixture.query({ uri: galleryUri })).body.view).toMatchObject({
+      viewer: {},
+    })
+  })
+
+  it('populates subscriptions for publication roots and article publishers across single, batch, latest and pinned views', async () => {
+    await using fixture = await setup()
+    const subscription = atUri(
+      viewer,
+      site.standard.graph.subscription.$type,
+      'sub',
+    )
+    fixture.viewerActions.set(pubUri, subscription)
+    const records = [
+      { uri: pubUri },
+      { uri: pubUri, cid: cidA },
+      { uri: docUri },
+      { uri: docUri, cid: cidB },
+    ]
+    const expected = (viewer: { subscription?: AtUriString }) => [
+      { view: { viewer } },
+      { view: { viewer } },
+      { view: { publisher: { viewer } } },
+      { view: { publisher: { viewer } } },
+    ]
+
+    const batch = await fixture.fetchBatch({ records })
+    expect(batch.status).toBe(200)
+    expect(batch.body.views).toMatchObject(expected({ subscription }))
+    for (const [i, record] of records.entries()) {
+      const single = await fixture.query(record)
+      expect(single.status).toBe(200)
+      expect(single.body).toMatchObject(expected({ subscription })[i])
+      expect(uris(single.body.associatedRefs)).not.toContain(subscription)
+    }
+    const other = await fixture.fetchBatch({ records }, 'did:plc:other')
+    expect(other.status).toBe(200)
+    expect(other.body.views).toMatchObject(expected({}))
+    fixture.viewerActions.clear()
+    const unsubscribed = await fixture.fetchBatch({ records })
+    expect(unsubscribed.status).toBe(200)
+    expect(unsubscribed.body.views).toMatchObject(expected({}))
   })
 
   it('keeps gallery associations separate from unrelated batch roots', async () => {
